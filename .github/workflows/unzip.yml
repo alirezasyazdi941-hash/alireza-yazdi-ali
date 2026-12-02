@@ -1,0 +1,76 @@
+# Unpacks any .zip uploaded to the repository root, commits the files, removes the zip.
+name: Auto unzip
+
+on:
+  push:
+    paths: ['*.zip']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-unzip
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Extract safely
+        run: |
+          python3 -I - <<'PY'
+          import pathlib, stat, sys, zipfile
+
+          ROOT = pathlib.Path.cwd().resolve()
+          MAX_FILES, MAX_BYTES = 2000, 50 * 1024 * 1024
+          PROTECTED = {".git", ".github"}   # a zip may never change workflows or git data
+          JUNK = {"__MACOSX", ".DS_Store"}
+
+          def plan(archive):
+              entries = []
+              for info in archive.infolist():
+                  path = pathlib.PurePosixPath(info.filename)
+                  if info.is_dir() or JUNK & set(path.parts):
+                      continue
+                  if path.is_absolute() or ".." in path.parts or "\\" in info.filename:
+                      sys.exit(f"Unsafe path in zip: {info.filename!r}")
+                  if stat.S_ISLNK(info.external_attr >> 16):
+                      sys.exit(f"Symbolic link in zip: {info.filename!r}")
+                  entries.append((info, path.parts))
+              if len(entries) > MAX_FILES or sum(i.file_size for i, _ in entries) > MAX_BYTES:
+                  sys.exit("Zip is too large.")
+              # If everything sits in one wrapper folder holding a README, drop that folder.
+              tops = {parts[0] for _, parts in entries}
+              if len(tops) == 1 and any(parts[1:] == ("README.md",) for _, parts in entries):
+                  entries = [(i, parts[1:]) for i, parts in entries]
+              result = []
+              for info, parts in entries:
+                  if PROTECTED & {p.lower() for p in parts}:
+                      print("Skipped protected file:", info.filename)
+                      continue
+                  target = ROOT.joinpath(*parts)
+                  if not target.resolve().is_relative_to(ROOT):
+                      sys.exit(f"Path leaves the repository: {info.filename!r}")
+                  result.append((info, target))
+              return result
+
+          for zip_path in sorted(ROOT.glob("*.zip")):
+              with zipfile.ZipFile(zip_path) as archive:
+                  files = plan(archive)          # check everything before writing anything
+                  for info, target in files:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      target.write_bytes(archive.read(info))
+              zip_path.unlink()
+              print(f"{zip_path.name}: extracted {len(files)} files")
+          PY
+
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -m "Unzip uploaded archive"
+          git push
